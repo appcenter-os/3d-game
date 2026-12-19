@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orb Runner 3D</title>
+<style>
+  :root { --bg:#0d1b2a; --ink:#e8f1f2; --hot:#ff5d73; --cool:#3ddc97; --gold:#ffc857; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--ink); font-family:"Trebuchet MS",Verdana,sans-serif; overflow:hidden; }
+  canvas { display:block; }
+  #hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; padding:14px 18px; font-size:20px; pointer-events:none; text-shadow:0 2px 6px #000; }
+  #menu { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:rgba(13,27,42,.82); text-align:center; padding:20px; }
+  #menu h1 { font-size:clamp(36px,8vw,72px); margin:0; letter-spacing:2px; color:var(--gold); }
+  #menu p { margin:0; max-width:420px; line-height:1.5; }
+  button { font:inherit; font-size:20px; padding:12px 32px; border:0; border-radius:8px; background:var(--cool); color:#08221a; cursor:pointer; }
+  button:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
+  .hidden { display:none !important; }
+  #touch { position:fixed; bottom:0; left:0; right:0; height:35%; display:flex; }
+  #touch div { flex:1; }
+</style>
+</head>
+<body>
+<div id="hud"><span id="score">Score 0</span><span id="lives">Lives 3</span><span id="best">Best 0</span></div>
+<div id="menu">
+  <h1 id="title">Orb Runner 3D</h1>
+  <p id="msg">Roll down the track. Collect gold orbs, dodge red blocks. Move with A/D or the arrow keys, jump with Space. On a phone, tap the left or right side to steer and swipe up to jump.</p>
+  <button id="play">Play</button>
+</div>
+<div id="touch" class="hidden"><div id="tl"></div><div id="tr"></div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  const LANES = [-3, 0, 3];
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0d1b2a);
+  scene.fog = new THREE.Fog(0x0d1b2a, 20, 90);
+
+  const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 200);
+  camera.position.set(0, 4.5, 8);
+  camera.lookAt(0, 1, -10);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.shadowMap.enabled = true;
+  document.body.prepend(renderer.domElement);
+
+  scene.add(new THREE.HemisphereLight(0xbfe9ff, 0x1b2a3a, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+  sun.position.set(6, 12, 6);
+  sun.castShadow = true;
+  scene.add(sun);
+
+  // Track made of recycled tiles
+  const tileGeo = new THREE.BoxGeometry(10, 0.4, 10);
+  const tiles = [];
+  for (let i = 0; i < 12; i++) {
+    const m = new THREE.MeshStandardMaterial({ color: i % 2 ? 0x1f3b57 : 0x2a4d70 });
+    const t = new THREE.Mesh(tileGeo, m);
+    t.position.set(0, -0.2, 5 - i * 10);
+    t.receiveShadow = true;
+    scene.add(t);
+    tiles.push(t);
+  }
+
+  // Player
+  const player = new THREE.Mesh(
+    new THREE.SphereGeometry(0.9, 32, 24),
+    new THREE.MeshStandardMaterial({ color: 0x3ddc97, roughness: 0.3, metalness: 0.2 })
+  );
+  player.castShadow = true;
+  scene.add(player);
+
+  // Pooled obstacles and orbs
+  const blockGeo = new THREE.BoxGeometry(2.2, 2.2, 2.2);
+  const blockMat = new THREE.MeshStandardMaterial({ color: 0xff5d73 });
+  const orbGeo = new THREE.SphereGeometry(0.5, 16, 12);
+  const orbMat = new THREE.MeshStandardMaterial({ color: 0xffc857, emissive: 0x6b4a00 });
+  const blocks = [], orbs = [];
+  for (let i = 0; i < 14; i++) {
+    const b = new THREE.Mesh(blockGeo, blockMat);
+    b.castShadow = true;
+    scene.add(b); blocks.push(b);
+  }
+  for (let i = 0; i < 20; i++) {
+    const o = new THREE.Mesh(orbGeo, orbMat);
+    scene.add(o); orbs.push(o);
+  }
+
+  const ui = {
+    score: document.getElementById('score'), lives: document.getElementById('lives'),
+    best: document.getElementById('best'), menu: document.getElementById('menu'),
+    title: document.getElementById('title'), msg: document.getElementById('msg'),
+    play: document.getElementById('play'), touch: document.getElementById('touch')
+  };
+
+  let best = 0;
+  try { best = +localStorage.getItem('orbrunner-best') || 0; } catch (e) {}
+  ui.best.textContent = 'Best ' + best;
+
+  let state, running = false, last = 0;
+
+  function reset() {
+    state = { lane: 1, x: 0, y: 0.9, vy: 0, speed: 18, score: 0, lives: 3, hitCooldown: 0, dist: 0 };
+    blocks.forEach((b, i) => place(b, -30 - i * 18, true));
+    orbs.forEach((o, i) => place(o, -20 - i * 11, false));
+    updateHud();
+  }
+
+  function place(mesh, z, isBlock) {
+    mesh.position.set(LANES[Math.floor(Math.random() * 3)], isBlock ? 1.1 : 1.2, z);
+  }
+
+  function updateHud() {
+    ui.score.textContent = 'Score ' + Math.floor(state.score);
+    ui.lives.textContent = 'Lives ' + state.lives;
+  }
+
+  // Input
+  const jump = () => { if (running && state.y <= 0.91) state.vy = 12; };
+  const steer = d => { if (running) state.lane = Math.max(0, Math.min(2, state.lane + d)); };
+  addEventListener('keydown', e => {
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA') steer(-1);
+    if (e.code === 'ArrowRight' || e.code === 'KeyD') steer(1);
+    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+  });
+  let touchY = null;
+  addEventListener('touchstart', e => { touchY = e.touches[0].clientY; }, { passive: true });
+  addEventListener('touchend', e => {
+    const t = e.changedTouches[0];
+    if (touchY !== null && touchY - t.clientY > 40) jump();
+    touchY = null;
+  }, { passive: true });
+  document.getElementById('tl').addEventListener('click', () => steer(-1));
+  document.getElementById('tr').addEventListener('click', () => steer(1));
+
+  function start() {
+    reset();
+    running = true;
+    ui.menu.classList.add('hidden');
+    ui.touch.classList.toggle('hidden', !('ontouchstart' in window));
+    last = performance.now();
+  }
+  ui.play.addEventListener('click', start);
+
+  function gameOver() {
+    running = false;
+    const final = Math.floor(state.score);
+    if (final > best) {
+      best = final;
+      try { localStorage.setItem('orbrunner-best', best); } catch (e) {}
+    }
+    ui.best.textContent = 'Best ' + best;
+    ui.title.textContent = 'Game over';
+    ui.msg.textContent = 'You scored ' + final + '. Beat your best of ' + best + '?';
+    ui.play.textContent = 'Play again';
+    ui.menu.classList.remove('hidden');
+    ui.touch.classList.add('hidden');
+  }
+
+  function update(dt) {
+    const s = state;
+    s.speed = Math.min(42, s.speed + dt * 0.4);
+    s.dist += s.speed * dt;
+    s.score += s.speed * dt * 0.1;
+    s.hitCooldown = Math.max(0, s.hitCooldown - dt);
+
+    s.x += (LANES[s.lane] - s.x) * Math.min(1, dt * 12);
+    s.vy -= 30 * dt;
+    s.y += s.vy * dt;
+    if (s.y < 0.9) { s.y = 0.9; s.vy = 0; }
+    player.position.set(s.x, s.y, 0);
+    player.rotation.x -= s.speed * dt * 0.5;
+    player.visible = s.hitCooldown <= 0 || Math.floor(s.hitCooldown * 12) % 2 === 0;
+
+    tiles.forEach(t => {
+      t.position.z += s.speed * dt;
+      if (t.position.z > 15) t.position.z -= 120;
+    });
+
+    blocks.forEach(b => {
+      b.position.z += s.speed * dt;
+      if (b.position.z > 6) place(b, b.position.z - 14 * 18, true);
+      if (s.hitCooldown <= 0 &&
+          Math.abs(b.position.z) < 1.8 && Math.abs(b.position.x - s.x) < 1.6 && s.y < 2.4) {
+        s.lives--; s.hitCooldown = 1.5; updateHud();
+        if (s.lives <= 0) gameOver();
+      }
+    });
+
+    orbs.forEach(o => {
+      o.position.z += s.speed * dt;
+      o.rotation.y += dt * 3;
+      if (o.position.z > 6) place(o, o.position.z - 20 * 11, false);
+      if (Math.abs(o.position.z) < 1.5 && Math.abs(o.position.x - s.x) < 1.4 && Math.abs(o.position.y - s.y) < 1.8) {
+        s.score += 50; updateHud();
+        place(o, o.position.z - 20 * 11, false);
+      }
+    });
+
+    camera.position.x += (s.x * 0.5 - camera.position.x) * Math.min(1, dt * 4);
+    updateHud();
+  }
+
+  function loop(now) {
+    requestAnimationFrame(loop);
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (running) update(dt);
+    renderer.render(scene, camera);
+  }
+
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
